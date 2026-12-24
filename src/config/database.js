@@ -1,19 +1,15 @@
-// src/config/database.js
 import mongoose from 'mongoose'
-import dotenv from 'dotenv'
-
-dotenv.config()
+import { getEnv } from './env.js'
+import logger from '../utils/logger.js'
 
 const connectDB = async () => {
   try {
-    const conn = await mongoose.connect(process.env.MONGODB_URI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-    })
-    console.log(`✅ MongoDB Connected: ${conn.connection.host}`)
+    const env = getEnv()
+    const conn = await mongoose.connect(env.MONGODB_URI)
+    logger.info('database_connected')
     return conn
   } catch (error) {
-    console.error(`❌ Error: ${error.message}`)
+    logger.error('database_connection_failed', { error })
     process.exit(1)
   }
 }

@@ -1,32 +1,19 @@
-import mongoose from 'mongoose'
 import PromoCode from '../models/PromoCode.js'
 import PromoRedemption from '../models/PromoRedemption.js'
 import Product, { PRODUCT_CATEGORIES } from '../models/Product.js'
+import { validateOrderItemsInput, resolveOrderItems } from '../utils/orderPricing.js'
+import { parsePagination, buildPaginationMeta } from '../utils/pagination.js'
+import { normalizeSearchTerm, buildLiteralRegex } from '../utils/search.js'
 
 const round = (n) => Math.round(n * 100) / 100
 
-// Hydrate cart items (id + quantity) with price/category from the database
 export const loadCartItems = async (items) => {
-  if (!Array.isArray(items) || items.length === 0) return null
+  const parsed = validateOrderItemsInput(items)
+  if (!parsed.ok) return parsed
 
-  const ids = [...new Set(items.map(i => i && i.product).filter(Boolean))]
-    .filter(id => mongoose.isValidObjectId(id))
-  if (ids.length === 0) return null
-
-  const products = await Product.find({ _id: { $in: ids } }).select('price category')
-  const byId = new Map(products.map(p => [String(p._id), p]))
-
-  const hydrated = []
-  for (const item of items) {
-    const product = byId.get(String(item.product))
-    if (!product) return null
-    hydrated.push({
-      price: product.price,
-      quantity: Number(item.quantity) || 1,
-      category: product.category
-    })
-  }
-  return hydrated
+  const ids = [...new Set(parsed.items.map(item => item.productId))]
+  const products = await Product.find({ _id: { $in: ids } })
+  return resolveOrderItems(parsed.items, products)
 }
 
 const normalizeCategories = (value) => {
@@ -41,14 +28,12 @@ const normalizeCategories = (value) => {
 
   const invalid = categories.filter(c => !PRODUCT_CATEGORIES.includes(c))
   if (invalid.length > 0) {
-    return { ok: false, message: `Invalid category: ${invalid.join(', ')}` }
+    return { ok: false, message: 'One or more promo categories are invalid' }
   }
 
   return { ok: true, categories }
 }
 
-// Shared validation used by both the validate endpoint and order creation
-// cartItems: optional [{ price, quantity, category }] loaded from the database
 export const evaluatePromo = async (rawCode, userId, subtotal, cartItems = null) => {
   const code = String(rawCode || '').trim().toUpperCase()
 
@@ -93,8 +78,6 @@ export const evaluatePromo = async (rawCode, userId, subtotal, cartItems = null)
   const categoryLabel = promoCategories.join(', ')
 
   if (!appliesToAll) {
-    // Every item in the cart must belong to an allowed category,
-    // otherwise the promo code does not apply at all.
     if (!hasItems) {
       return {
         ok: false,
@@ -148,18 +131,21 @@ export const evaluatePromo = async (rawCode, userId, subtotal, cartItems = null)
   return { ok: true, promo, discount, cartSubtotal, eligibleSubtotal }
 }
 
-// POST /api/promo-codes/validate  (any logged-in user)
-export const validatePromoCode = async (req, res) => {
+export const validatePromoCode = async (req, res, next) => {
   try {
-    const { code, subtotal, items } = req.body
-    const cartItems = await loadCartItems(items)
-    const result = await evaluatePromo(code, req.user._id, subtotal, cartItems)
+    const { code, items } = req.body
+    const cart = await loadCartItems(items)
+    if (!cart.ok) {
+      return res.status(cart.status || 400).json({ success: false, message: cart.message })
+    }
+
+    const result = await evaluatePromo(code, req.user._id, cart.subtotal, cart.promoCart)
 
     if (!result.ok) {
       return res.status(400).json({ success: false, message: result.message })
     }
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         code: result.promo.code,
@@ -172,33 +158,47 @@ export const validatePromoCode = async (req, res) => {
       }
     })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// GET /api/promo-codes  (admin/manager)
-export const getPromoCodes = async (req, res) => {
+export const getPromoCodes = async (req, res, next) => {
   try {
-    const { search } = req.query
-    const filter = {}
+    const pagination = parsePagination(req.query)
+    if (!pagination.ok) {
+      return res.status(400).json({ success: false, message: pagination.message })
+    }
 
-    if (search) {
-      const regex = new RegExp(String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+    const normalizedSearch = normalizeSearchTerm(req.query.search ?? '')
+    if (!normalizedSearch.ok) {
+      return res.status(400).json({ success: false, message: normalizedSearch.message })
+    }
+
+    const filter = {}
+    if (normalizedSearch.value) {
+      const regex = buildLiteralRegex(normalizedSearch.value)
       filter.$or = [{ code: regex }, { description: regex }]
     }
 
-    const promos = await PromoCode.find(filter)
-      .sort({ createdAt: -1 })
-      .lean()
+    const [promos, total] = await Promise.all([
+      PromoCode.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+      PromoCode.countDocuments(filter)
+    ])
 
-    const redemptions = await PromoRedemption.find({ promo: { $in: promos.map(p => p._id) } })
-      .select('promo user')
-      .lean()
+    const redemptions = promos.length > 0
+      ? await PromoRedemption.find({ promo: { $in: promos.map(p => p._id) } })
+          .select('promo user')
+          .lean()
+      : []
 
-    const uniqueUsers = redemptions.reduce((acc, r) => {
-      const key = `${r.promo}`
+    const uniqueUsers = redemptions.reduce((acc, redemption) => {
+      const key = `${redemption.promo}`
       if (!acc[key]) acc[key] = new Set()
-      acc[key].add(`${r.user}`)
+      acc[key].add(`${redemption.user}`)
       return acc
     }, {})
 
@@ -207,14 +207,21 @@ export const getPromoCodes = async (req, res) => {
       usedByUsers: uniqueUsers[`${promo._id}`] ? uniqueUsers[`${promo._id}`].size : 0
     }))
 
-    res.json({ success: true, data })
+    return res.json({
+      success: true,
+      data,
+      pagination: buildPaginationMeta({
+        page: pagination.page,
+        limit: pagination.limit,
+        total
+      })
+    })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// POST /api/promo-codes  (admin)
-export const createPromoCode = async (req, res) => {
+export const createPromoCode = async (req, res, next) => {
   try {
     const {
       code, description = '', type = 'percent', value,
@@ -247,7 +254,7 @@ export const createPromoCode = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Expiry date must be after the start date' })
     }
 
-    const existing = await PromoCode.findOne({ code: normalizedCode })
+    const existing = await PromoCode.findOne({ code: normalizedCode }).select('_id').lean()
     if (existing) {
       return res.status(400).json({ success: false, message: 'A promo code with this code already exists' })
     }
@@ -258,27 +265,26 @@ export const createPromoCode = async (req, res) => {
       type,
       value: numericValue,
       minOrderValue: Number(minOrderValue) || 0,
-      maxDiscount: maxDiscount === null || maxDiscount === '' ? null : Number(maxDiscount),
+      maxDiscount: maxDiscount === null || maxDiscount === '' || maxDiscount === undefined ? null : Number(maxDiscount),
       startsAt: start,
       expiresAt: end,
-      maxRedemptions: maxRedemptions === null || maxRedemptions === '' ? null : Number(maxRedemptions),
+      maxRedemptions: maxRedemptions === null || maxRedemptions === '' || maxRedemptions === undefined ? null : Number(maxRedemptions),
       perUserLimit: Number(perUserLimit) || 1,
       isActive: Boolean(isActive),
       categories: categoryCheck.categories,
       createdBy: req.user._id
     })
 
-    res.status(201).json({ success: true, data: promo })
+    return res.status(201).json({ success: true, data: promo })
   } catch (error) {
     if (error.code === 11000) {
       return res.status(400).json({ success: false, message: 'A promo code with this code already exists' })
     }
-    res.status(400).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// PUT /api/promo-codes/:id  (admin) - edit fields / pause / resume
-export const updatePromoCode = async (req, res) => {
+export const updatePromoCode = async (req, res, next) => {
   try {
     const promo = await PromoCode.findById(req.params.id)
     if (!promo) {
@@ -322,17 +328,16 @@ export const updatePromoCode = async (req, res) => {
     }
 
     await promo.save()
-    res.json({ success: true, data: promo })
+    return res.json({ success: true, data: promo })
   } catch (error) {
     if (error.code === 11000) {
       return res.status(400).json({ success: false, message: 'A promo code with this code already exists' })
     }
-    res.status(400).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// DELETE /api/promo-codes/:id  (admin)
-export const deletePromoCode = async (req, res) => {
+export const deletePromoCode = async (req, res, next) => {
   try {
     const promo = await PromoCode.findById(req.params.id)
     if (!promo) {
@@ -342,8 +347,8 @@ export const deletePromoCode = async (req, res) => {
     await PromoRedemption.deleteMany({ promo: promo._id })
     await promo.deleteOne()
 
-    res.json({ success: true, message: 'Promo code deleted successfully' })
+    return res.json({ success: true, message: 'Promo code deleted successfully' })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }

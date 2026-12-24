@@ -1,30 +1,37 @@
 import express from 'express'
 import {
-  register,
-  login,
   adminLogin,
-  getCurrentUser,
-  updateProfile,
   changePassword,
+  createAdmin,
   getAllUsers,
-  createAdmin
+  getCurrentUser,
+  login,
+  register,
+  updateProfile
 } from '../controllers/userController.js'
 import { protect, admin } from '../middleware/auth.js'
+import { loginRateLimiter } from '../middleware/rateLimit.js'
+import {
+  registerRequest,
+  loginRequest,
+  adminLoginRequest,
+  updateProfileRequest,
+  changePasswordRequest,
+  usersListRequest,
+  createAdminRequest
+} from '../validation/schemas.js'
 
 const router = express.Router()
 
-// Public routes
-router.post('/register', register)
-router.post('/login', login)
-router.post('/admin-login', adminLogin)
+router.post('/register', registerRequest, register)
+router.post('/login', loginRateLimiter, loginRequest, login)
+router.post('/admin-login', loginRateLimiter, adminLoginRequest, adminLogin)
 
-// Protected routes
 router.get('/me', protect, getCurrentUser)
-router.put('/me', protect, updateProfile)
-router.put('/change-password', protect, changePassword)
+router.put('/me', protect, updateProfileRequest, updateProfile)
+router.put('/change-password', protect, changePasswordRequest, changePassword)
 
-// Admin routes
-router.get('/', protect, admin, getAllUsers)
-router.post('/create-admin', protect, admin, createAdmin)
+router.get('/', protect, admin, usersListRequest, getAllUsers)
+router.post('/create-admin', protect, admin, createAdminRequest, createAdmin)
 
 export default router

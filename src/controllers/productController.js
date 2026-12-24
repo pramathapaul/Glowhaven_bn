@@ -1,400 +1,409 @@
-import Product from '../models/Product.js'
+import Product, { CATEGORIES_BY_DEPARTMENT } from '../models/Product.js'
+import { parsePagination, buildPaginationMeta } from '../utils/pagination.js'
+import { normalizeSearchTerm, buildLiteralRegex } from '../utils/search.js'
 
-// Improve search function in productController.js
-export const getProducts = async (req, res) => {
+const DEPARTMENTS = ['cosmetics', 'atelier']
+
+const DISCOUNT_EXPRESSION = {
+  $cond: [
+    {
+      $and: [
+        { $gt: ['$mrp', 0] },
+        { $gt: ['$price', 0] }
+      ]
+    },
+    {
+      $multiply: [
+        { $divide: [{ $subtract: ['$mrp', '$price'] }, '$mrp'] },
+        100
+      ]
+    },
+    0
+  ]
+}
+
+const resolveDepartment = (value) => {
+  if (value === undefined || value === null || value === '') {
+    return { ok: true, department: 'cosmetics' }
+  }
+  const department = String(value).trim().toLowerCase()
+  if (!DEPARTMENTS.includes(department)) {
+    return { ok: false, message: 'Department must be cosmetics or atelier' }
+  }
+  return { ok: true, department }
+}
+
+const applyDepartmentFilter = (filter, value) => {
+  const department = String(value || 'cosmetics').trim().toLowerCase()
+  if (department === 'all') return
+  if (department === 'atelier') {
+    filter.department = 'atelier'
+  } else {
+    filter.department = { $nin: ['atelier'] }
+  }
+}
+
+const validateCategoryForDepartment = (department, category) => {
+  const allowed = CATEGORIES_BY_DEPARTMENT[department] || []
+  if (!category || !allowed.includes(category)) {
+    const label = department === 'atelier' ? 'Atelier' : 'Cosmetics'
+    return `Category "${category || ''}" is not available in the ${label} department`
+  }
+  return null
+}
+
+const withColorIds = (colors) => {
+  if (!Array.isArray(colors)) return colors
+  return colors.map((color) => ({
+    ...color,
+    colorId: color.colorId || (color._id ? String(color._id) : '')
+  }))
+}
+
+const validateColorVariants = (colors) => {
+  if (!Array.isArray(colors) || colors.length === 0) {
+    return { ok: false, message: 'Please add at least one color variant' }
+  }
+
+  const seenIds = new Set()
+  const normalized = []
+
+  for (const color of colors) {
+    if (!color.name || !color.hex || !color.img) {
+      return { ok: false, message: 'Each color must have name, hex code, and image' }
+    }
+
+    const colorId = String(color.colorId || '').trim()
+    if (!colorId) {
+      return { ok: false, message: 'Each color variant must have a unique Color ID' }
+    }
+
+    const key = colorId.toLowerCase()
+    if (seenIds.has(key)) {
+      return { ok: false, message: `Duplicate color ID "${colorId}". Each color variant must have a different ID` }
+    }
+    seenIds.add(key)
+    normalized.push({ ...color, colorId })
+  }
+
+  return { ok: true, colors: normalized }
+}
+
+const applySearch = (filter, rawSearch) => {
+  const normalized = normalizeSearchTerm(rawSearch ?? '')
+  if (!normalized.ok) return normalized
+  if (!normalized.value) return { ok: true }
+
+  const regex = buildLiteralRegex(normalized.value)
+  filter.$or = [
+    { name: regex },
+    { sku: regex },
+    { desc: regex },
+    { category: regex },
+    { subcategory: regex },
+    { details: regex },
+    { 'colors.colorId': regex },
+    { 'colors.name': regex }
+  ]
+  return { ok: true }
+}
+
+const toProductResponse = (product) => {
+  const discountPercent = product.mrp && product.price && product.mrp > 0
+    ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
+    : 0
+
+  const colors = product.hasColors && Array.isArray(product.colors)
+    ? product.colors.map((color) => ({
+        ...color,
+        discountPercent: color.mrp && color.price && color.mrp > 0
+          ? Math.round(((color.mrp - color.price) / color.mrp) * 100)
+          : 0
+      }))
+    : product.colors
+
+  return {
+    ...product,
+    id: product._id,
+    discountPercent,
+    colors: withColorIds(colors)
+  }
+}
+
+const parseRequestPagination = (req) => parsePagination(req.query)
+
+export const getProducts = async (req, res, next) => {
   try {
-    const { category, subcategory, search, sort, minPrice, maxPrice, minDiscount, page = 1, limit = 20 } = req.query
+    const {
+      category, subcategory, search, sort,
+      minPrice, maxPrice, minDiscount, department
+    } = req.query
+
+    const pagination = parseRequestPagination(req)
+    if (!pagination.ok) {
+      return res.status(400).json({ success: false, message: pagination.message })
+    }
 
     const filter = { isActive: true }
+    applyDepartmentFilter(filter, department)
 
-    // Category filter
     if (category && category !== 'All') {
       filter.category = category
     }
-
-    // Subcategory filter
     if (subcategory) {
       filter.subcategory = subcategory
     }
 
-    // Search filter - IMPROVED
-    if (search) {
-      filter.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { sku: { $regex: search, $options: 'i' } },
-        { desc: { $regex: search, $options: 'i' } },
-        { category: { $regex: search, $options: 'i' } },
-        { subcategory: { $regex: search, $options: 'i' } },
-        { details: { $regex: search, $options: 'i' } }
-      ]
+    const searchResult = applySearch(filter, search)
+    if (!searchResult.ok) {
+      return res.status(400).json({ success: false, message: searchResult.message })
     }
 
-    // Price range filter
-    if (minPrice || maxPrice) {
+    if (minPrice !== undefined && minPrice !== '' || maxPrice !== undefined && maxPrice !== '') {
       filter.price = {}
-      if (minPrice) filter.price.$gte = parseFloat(minPrice)
-      if (maxPrice) filter.price.$lte = parseFloat(maxPrice)
+      if (minPrice !== undefined && minPrice !== '') filter.price.$gte = Number(minPrice)
+      if (maxPrice !== undefined && maxPrice !== '') filter.price.$lte = Number(maxPrice)
     }
 
-    // Sort options
-    let sortOption = {}
-    switch (sort) {
-      case 'price_asc':
-        sortOption = { price: 1 }
-        break
-      case 'price_desc':
-        sortOption = { price: -1 }
-        break
-      case 'rating':
-        sortOption = { rating: -1 }
-        break
-      case 'newest':
-        sortOption = { createdAt: -1 }
-        break
-      case 'discount':
-        sortOption = { discountPercent: -1 }
-        break
-      default:
-        sortOption = { createdAt: -1 }
+    const minimumDiscount = Number(minDiscount)
+    if (Number.isFinite(minimumDiscount) && minimumDiscount > 0 && minimumDiscount <= 100) {
+      filter.$expr = { $gte: [DISCOUNT_EXPRESSION, minimumDiscount] }
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit)
-
-    const calcDiscount = (product) => {
-      if (!product.mrp || product.mrp <= 0 || !product.price) return 0
-      return ((product.mrp - product.price) / product.mrp) * 100
+    const sortOptions = {
+      price_asc: { price: 1, _id: 1 },
+      price_desc: { price: -1, _id: -1 },
+      rating: { rating: -1, _id: -1 },
+      newest: { createdAt: -1, _id: -1 }
     }
+    const sortOption = sortOptions[sort] || sortOptions.newest
+    const shouldAggregate = sort === 'discount'
 
-    let products
-    let total
-
-    if (minDiscount && !isNaN(parseFloat(minDiscount)) && parseFloat(minDiscount) > 0) {
-      const minDisc = parseFloat(minDiscount)
-      const allProducts = await Product.find(filter).sort(sortOption).lean()
-      const discounted = allProducts.filter(product => calcDiscount(product) >= minDisc)
-      total = discounted.length
-      products = discounted.slice(skip, skip + parseInt(limit))
-    } else {
-      ;[products, total] = await Promise.all([
-        Product.find(filter)
+    const productsPromise = shouldAggregate
+      ? Product.aggregate([
+          { $match: filter },
+          { $addFields: { _discountSort: DISCOUNT_EXPRESSION } },
+          { $sort: { _discountSort: -1, _id: -1 } },
+          { $skip: pagination.skip },
+          { $limit: pagination.limit },
+          { $project: { _discountSort: 0 } }
+        ])
+      : Product.find(filter)
           .sort(sortOption)
-          .skip(skip)
-          .limit(parseInt(limit))
-          .lean(),
-        Product.countDocuments(filter)
-      ])
+          .skip(pagination.skip)
+          .limit(pagination.limit)
+          .lean()
+
+    const [products, total] = await Promise.all([
+      productsPromise,
+      Product.countDocuments(filter)
+    ])
+
+    return res.json({
+      success: true,
+      data: products.map(toProductResponse),
+      pagination: buildPaginationMeta({
+        page: pagination.page,
+        limit: pagination.limit,
+        total
+      })
+    })
+  } catch (error) {
+    return next(error)
+  }
+}
+
+export const getAllProductsAdmin = async (req, res, next) => {
+  try {
+    const pagination = parseRequestPagination(req)
+    if (!pagination.ok) {
+      return res.status(400).json({ success: false, message: pagination.message })
     }
 
-    // Calculate discount for each product
-    const productsWithDiscount = products.map(product => {
-      const discountPercent = product.mrp && product.price && product.mrp > 0
-        ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-        : 0
+    const filter = {}
+    const searchResult = applySearch(filter, req.query.search)
+    if (!searchResult.ok) {
+      return res.status(400).json({ success: false, message: searchResult.message })
+    }
 
-      let colorsWithDiscount = null
-      if (product.hasColors && product.colors) {
-        colorsWithDiscount = product.colors.map(color => {
-          const colorDiscount = color.mrp && color.price && color.mrp > 0
-            ? Math.round(((color.mrp - color.price) / color.mrp) * 100)
-            : 0
-          return {
-            ...color,
-            discountPercent: colorDiscount
-          }
-        })
-      }
+    const [products, total] = await Promise.all([
+      Product.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+      Product.countDocuments(filter)
+    ])
 
-      return {
-        ...product,
-        id: product._id,
-        discountPercent,
-        colors: colorsWithDiscount || product.colors
-      }
-    })
-
-    res.json({
+    return res.json({
       success: true,
-      data: productsWithDiscount,
-      pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
-        total,
-        pages: Math.ceil(total / parseInt(limit))
-      }
+      data: products.map(toProductResponse),
+      pagination: buildPaginationMeta({
+        page: pagination.page,
+        limit: pagination.limit,
+        total
+      })
     })
   } catch (error) {
-    console.error('Get products error:', error)
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Admin: get all products (active + inactive)
-export const getAllProductsAdmin = async (req, res) => {
-  try {
-    const products = await Product.find({}).sort({ createdAt: -1 }).lean()
-
-    const data = products.map((product) => {
-      const discountPercent = product.mrp && product.price && product.mrp > 0
-        ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-        : 0
-
-      const colors = product.hasColors && product.colors
-        ? product.colors.map((color) => ({
-            ...color,
-            discountPercent: color.mrp && color.price && color.mrp > 0
-              ? Math.round(((color.mrp - color.price) / color.mrp) * 100)
-              : 0
-          }))
-        : product.colors
-
-      return {
-        ...product,
-        id: product._id,
-        discountPercent,
-        colors
-      }
-    })
-
-    res.json({
-      success: true,
-      data,
-      pagination: {
-        page: 1,
-        limit: data.length || 1,
-        total: data.length,
-        pages: 1
-      }
-    })
-  } catch (error) {
-    console.error('Get all products (admin) error:', error)
-    res.status(500).json({ success: false, message: error.message })
-  }
-}
-
-// Get single product
-export const getProduct = async (req, res) => {
+export const getProduct = async (req, res, next) => {
   try {
     const product = await Product.findById(req.params.id).lean()
-
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found' })
     }
+    return res.json({ success: true, data: toProductResponse(product) })
+  } catch (error) {
+    return next(error)
+  }
+}
 
-    const discountPercent = product.mrp && product.price && product.mrp > 0
-      ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-      : 0
-
-    // Calculate discount for colors
-    let colorsWithDiscount = null
-    if (product.hasColors && product.colors) {
-      colorsWithDiscount = product.colors.map(color => {
-        const colorDiscount = color.mrp && color.price && color.mrp > 0
-          ? Math.round(((color.mrp - color.price) / color.mrp) * 100)
-          : 0
-        return {
-          ...color,
-          discountPercent: colorDiscount
-        }
-      })
+export const getProductsByCategory = async (req, res, next) => {
+  try {
+    const pagination = parseRequestPagination(req)
+    if (!pagination.ok) {
+      return res.status(400).json({ success: false, message: pagination.message })
     }
 
-    res.json({
+    const filter = { category: req.params.category, isActive: true }
+    applyDepartmentFilter(filter, req.query.department)
+
+    const [products, total] = await Promise.all([
+      Product.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+      Product.countDocuments(filter)
+    ])
+
+    return res.json({
       success: true,
-      data: {
-        ...product,
-        id: product._id,
-        discountPercent,
-        colors: colorsWithDiscount || product.colors
-      }
+      data: products.map(toProductResponse),
+      pagination: buildPaginationMeta({
+        page: pagination.page,
+        limit: pagination.limit,
+        total
+      })
     })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Get products by category
-export const getProductsByCategory = async (req, res) => {
+export const getFeaturedProducts = async (req, res, next) => {
   try {
-    const { category } = req.params
-    const products = await Product.find({ category, isActive: true }).lean()
-
-    const productsWithDiscount = products.map(product => {
-      const discountPercent = product.mrp && product.price && product.mrp > 0
-        ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-        : 0
-      return {
-        ...product,
-        id: product._id,
-        discountPercent
-      }
-    })
-
-    res.json({ success: true, data: productsWithDiscount })
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
-  }
-}
-
-// Get featured products
-export const getFeaturedProducts = async (req, res) => {
-  try {
-    const products = await Product.find({ tag: { $ne: null }, isActive: true })
+    const filter = { tag: { $ne: null }, isActive: true }
+    applyDepartmentFilter(filter, req.query.department)
+    const products = await Product.find(filter)
+      .sort({ createdAt: -1, _id: -1 })
       .limit(4)
       .lean()
 
-    const productsWithDiscount = products.map(product => {
-      const discountPercent = product.mrp && product.price && product.mrp > 0
-        ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-        : 0
-      return {
-        ...product,
-        id: product._id,
-        discountPercent
-      }
+    return res.json({
+      success: true,
+      data: products.map(toProductResponse)
     })
-
-    res.json({ success: true, data: productsWithDiscount })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Create product (admin only)
-export const createProduct = async (req, res) => {
+const normalizeProductPayload = async (productData, existingProduct = null) => {
+  const resolvedDepartment = resolveDepartment(
+    productData.department !== undefined ? productData.department : existingProduct?.department
+  )
+  if (!resolvedDepartment.ok) {
+    return { ok: false, status: 400, message: resolvedDepartment.message }
+  }
+
+  const department = resolvedDepartment.department
+  const category = productData.category !== undefined ? productData.category : existingProduct?.category
+  const categoryError = validateCategoryForDepartment(department, category)
+  if (categoryError) {
+    return { ok: false, status: 400, message: categoryError }
+  }
+
+  if (productData.price > productData.mrp) {
+    return { ok: false, status: 400, message: 'Selling price cannot be greater than MRP' }
+  }
+
+  const sku = typeof productData.sku === 'string' ? productData.sku.trim() : ''
+  if (!sku) {
+    return { ok: false, status: 400, message: 'SKU is required' }
+  }
+
+  const duplicateFilter = { sku }
+  if (existingProduct) {
+    duplicateFilter._id = { $ne: existingProduct._id }
+  }
+  const duplicateSku = await Product.findOne(duplicateFilter).select('_id').lean()
+  if (duplicateSku) {
+    return { ok: false, status: 400, message: 'A product with this SKU already exists' }
+  }
+
+  const normalized = { ...productData, department, sku }
+
+  if (normalized.hasColors) {
+    const colorValidation = validateColorVariants(normalized.colors)
+    if (!colorValidation.ok) {
+      return { ok: false, status: 400, message: colorValidation.message }
+    }
+
+    normalized.colors = colorValidation.colors.map((color) => ({
+      colorId: color.colorId,
+      name: color.name,
+      hex: color.hex,
+      img: color.img,
+      mrp: normalized.mrp,
+      price: normalized.price,
+      stock: color.stock ?? 0,
+      sku: color.sku ?? ''
+    }))
+    normalized.stock = normalized.colors.reduce(
+      (sum, color) => sum + (Number.parseInt(color.stock, 10) || 0),
+      0
+    )
+  } else if (normalized.hasColors === false || normalized.colors !== undefined) {
+    normalized.colors = []
+  }
+
+  return { ok: true, productData: normalized }
+}
+
+export const createProduct = async (req, res, next) => {
   try {
-    const productData = req.body
-
-    // Validate price vs MRP
-    if (productData.price > productData.mrp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Selling price cannot be greater than MRP'
-      })
+    const normalized = await normalizeProductPayload(req.body)
+    if (!normalized.ok) {
+      return res.status(normalized.status).json({ success: false, message: normalized.message })
     }
 
-    // Validate SKU
-    if (!productData.sku || !productData.sku.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: 'SKU is required'
-      })
-    }
-
-    const existingSku = await Product.findOne({ sku: productData.sku.trim() })
-    if (existingSku) {
-      return res.status(400).json({
-        success: false,
-        message: 'A product with this SKU already exists'
-      })
-    }
-
-    // If product has colors, validate color data
-    if (productData.hasColors) {
-      if (!productData.colors || productData.colors.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please add at least one color variant'
-        })
-      }
-
-      // Validate each color
-      for (const color of productData.colors) {
-        if (!color.name || !color.hex || !color.img) {
-          return res.status(400).json({
-            success: false,
-            message: 'Each color must have name, hex code, and image'
-          })
-        }
-        // All color variants share the product's MRP and selling price
-        color.mrp = productData.mrp
-        color.price = productData.price
-      }
-
-      // Total stock = sum of each color's stock
-      productData.stock = productData.colors.reduce(
-        (sum, color) => sum + (parseInt(color.stock, 10) || 0),
-        0
-      )
-    }
-
-    const product = await Product.create(productData)
-    const productWithId = {
-      ...product.toObject(),
-      id: product._id
-    }
-
-    res.status(201).json({ success: true, data: productWithId })
+    const product = await Product.create(normalized.productData)
+    return res.status(201).json({
+      success: true,
+      data: toProductResponse(product.toObject())
+    })
   } catch (error) {
-    console.error('Create product error:', error)
-    res.status(400).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Update product (admin only)
-export const updateProduct = async (req, res) => {
+export const updateProduct = async (req, res, next) => {
   try {
-    const productData = req.body
-
-    // Validate price vs MRP
-    if (productData.price > productData.mrp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Selling price cannot be greater than MRP'
-      })
-    }
-
-    // Validate SKU
-    if (!productData.sku || !productData.sku.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: 'SKU is required'
-      })
-    }
-
-    const duplicateSku = await Product.findOne({
-      sku: productData.sku.trim(),
-      _id: { $ne: req.params.id }
-    })
-    if (duplicateSku) {
-      return res.status(400).json({
-        success: false,
-        message: 'A product with this SKU already exists'
-      })
-    }
-
-    // If product has colors, validate color data
-    if (productData.hasColors) {
-      if (!productData.colors || productData.colors.length === 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Please add at least one color variant'
-        })
-      }
-
-      for (const color of productData.colors) {
-        if (!color.name || !color.hex || !color.img) {
-          return res.status(400).json({
-            success: false,
-            message: 'Each color must have name, hex code, and image'
-          })
-        }
-        // All color variants share the product's MRP and selling price
-        color.mrp = productData.mrp
-        color.price = productData.price
-      }
-
-      // Total stock = sum of each color's stock
-      productData.stock = productData.colors.reduce(
-        (sum, color) => sum + (parseInt(color.stock, 10) || 0),
-        0
-      )
-    }
-
     const product = await Product.findById(req.params.id)
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found' })
     }
 
+    const normalized = await normalizeProductPayload(req.body, product)
+    if (!normalized.ok) {
+      return res.status(normalized.status).json({ success: false, message: normalized.message })
+    }
+
+    const productData = normalized.productData
     const schemaPaths = Product.schema.paths
     Object.keys(productData).forEach((key) => {
       if (key === 'id' || !(key in schemaPaths)) return
@@ -402,47 +411,38 @@ export const updateProduct = async (req, res) => {
     })
 
     await product.save()
-
-    const updatedProduct = product.toObject()
-
-    res.json({
+    return res.json({
       success: true,
-      data: {
-        ...updatedProduct,
-        id: updatedProduct._id
-      }
+      data: toProductResponse(product.toObject())
     })
   } catch (error) {
-    console.error('Update product error:', error)
-    res.status(400).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Delete product (admin only)
-export const deleteProduct = async (req, res) => {
+export const deleteProduct = async (req, res, next) => {
   try {
     const product = await Product.findByIdAndDelete(req.params.id)
-
     if (!product) {
       return res.status(404).json({ success: false, message: 'Product not found' })
     }
-
-    res.json({ success: true, message: 'Product deleted successfully' })
+    return res.json({ success: true, message: 'Product deleted successfully' })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }
 
-// Get categories (only ones that have active products)
-export const getCategories = async (req, res) => {
+export const getCategories = async (req, res, next) => {
   try {
-    const categories = await Product.distinct('category', { isActive: true })
-    const subcategories = await Product.distinct('subcategory', {
-      isActive: true,
-      subcategory: { $ne: '' }
-    })
+    const filter = { isActive: true }
+    applyDepartmentFilter(filter, req.query.department)
 
-    res.json({
+    const [categories, subcategories] = await Promise.all([
+      Product.distinct('category', filter),
+      Product.distinct('subcategory', { ...filter, subcategory: { $ne: '' } })
+    ])
+
+    return res.json({
       success: true,
       data: {
         categories: categories.filter(c => c).sort(),
@@ -450,6 +450,6 @@ export const getCategories = async (req, res) => {
       }
     })
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message })
+    return next(error)
   }
 }

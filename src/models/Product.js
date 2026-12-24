@@ -1,9 +1,23 @@
 import mongoose from 'mongoose'
 
-export const PRODUCT_CATEGORIES = [
+export const COSMETIC_CATEGORIES = [
   'Serums', 'Moisturizers', 'Cleansers', 'Masks', 'Toners', 'Eye Care',
   'Sun Care', 'Lipsticks', 'Nail Polish', 'Makeup', 'Accessories', 'Fragrance', 'Body Wash'
 ]
+
+export const GARMENT_CATEGORIES = [
+  'Sarees', 'Lehengas', 'Kurtis', 'Suits', 'Dresses', 'Gowns',
+  'Co-ord Sets', 'Menswear', 'Dupattas'
+]
+
+export const PRODUCT_CATEGORIES = [...COSMETIC_CATEGORIES, ...GARMENT_CATEGORIES]
+
+export const DEPARTMENTS = ['cosmetics', 'atelier']
+
+export const CATEGORIES_BY_DEPARTMENT = {
+  cosmetics: COSMETIC_CATEGORIES,
+  atelier: GARMENT_CATEGORIES
+}
 
 const productSchema = new mongoose.Schema({
   name: {
@@ -11,6 +25,16 @@ const productSchema = new mongoose.Schema({
     required: [true, 'Product name is required'],
     trim: true,
     maxlength: [100, 'Name cannot exceed 100 characters']
+  },
+  department: {
+    type: String,
+    enum: {
+      values: DEPARTMENTS,
+      message: 'Department must be cosmetics or atelier'
+    },
+    default: 'cosmetics',
+    lowercase: true,
+    trim: true
   },
   category: {
     type: String,
@@ -75,6 +99,11 @@ const productSchema = new mongoose.Schema({
     default: false
   },
   colors: [{
+    colorId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
     name: {
       type: String,
       required: function() { return this.hasColors }
@@ -144,6 +173,32 @@ const productSchema = new mongoose.Schema({
   timestamps: true
 })
 
+// Ensure the category belongs to the selected department
+productSchema.pre('validate', function() {
+  const department = this.department === 'atelier' ? 'atelier' : 'cosmetics'
+  const allowed = CATEGORIES_BY_DEPARTMENT[department] || []
+  if (this.category && !allowed.includes(this.category)) {
+    const label = department === 'atelier' ? 'Atelier' : 'Cosmetics'
+    throw new Error(`Category "${this.category}" is not available in the ${label} department`)
+  }
+
+  if (this.hasColors && Array.isArray(this.colors) && this.colors.length > 0) {
+    const seenColorIds = new Set()
+    for (const color of this.colors) {
+      const colorId = String(color.colorId || '').trim()
+      if (!colorId) {
+        throw new Error('Each color variant must have a unique Color ID')
+      }
+      color.colorId = colorId
+      const key = colorId.toLowerCase()
+      if (seenColorIds.has(key)) {
+        throw new Error(`Duplicate color ID "${colorId}". Each color variant must have a different ID`)
+      }
+      seenColorIds.add(key)
+    }
+  }
+})
+
 // Virtual field for discount percentage
 productSchema.virtual('discountPercent').get(function() {
   if (!this.mrp || !this.price || this.mrp === 0) return 0
@@ -152,6 +207,7 @@ productSchema.virtual('discountPercent').get(function() {
 
 // Index for search
 productSchema.index({ name: 'text', desc: 'text', category: 'text' })
+productSchema.index({ department: 1, category: 1, isActive: 1 })
 
 const Product = mongoose.model('Product', productSchema)
 

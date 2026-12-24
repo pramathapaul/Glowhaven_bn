@@ -33,9 +33,19 @@ const orderSchema = new mongoose.Schema({
     quantity: {
       type: Number,
       required: true,
-      min: [1, 'Quantity must be at least 1']
+      min: [1, 'Quantity must be at least 1'],
+      validate: {
+        validator: Number.isInteger,
+        message: 'Quantity must be a whole number'
+      }
     },
-    img: String
+    img: String,
+    color: {
+      colorId: String,
+      name: String,
+      hex: String,
+      img: String
+    }
   }],
   shippingAddress: {
     fullName: { type: String, required: true },
@@ -120,11 +130,10 @@ const orderSchema = new mongoose.Schema({
 })
 
 // Generate order ID before saving
-orderSchema.pre('save', function(next) {
+orderSchema.pre('save', function() {
   if (this.isNew && !this.orderId) {
     this.orderId = generateOrderId()
   }
-  next()
 })
 
 const Order = mongoose.model('Order', orderSchema)

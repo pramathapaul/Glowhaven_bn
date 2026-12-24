@@ -65,6 +65,18 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: null
   },
+  tokenVersion: {
+    type: Number,
+    default: 0
+  },
+  failedLoginAttempts: {
+    type: Number,
+    default: 0
+  },
+  lockUntil: {
+    type: Date,
+    default: null
+  },
   wishlist: [{
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Product'
@@ -74,12 +86,11 @@ const userSchema = new mongoose.Schema({
 })
 
 // Hash password before saving (only if password is provided)
-userSchema.pre('save', async function(next) {
-  if (!this.isModified('password') || !this.password) return next()
-  
+userSchema.pre('save', async function() {
+  if (!this.isModified('password') || !this.password) return
+
   const salt = await bcrypt.genSalt(10)
   this.password = await bcrypt.hash(this.password, salt)
-  next()
 })
 
 // Compare password method

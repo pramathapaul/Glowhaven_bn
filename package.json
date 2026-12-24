@@ -6,26 +6,37 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "nodemon server.js"
+    "dev": "nodemon server.js",
+    "seed": "node src/config/seedCosmetics.js",
+    "seed:cosmetics": "node src/config/seedCosmetics.js",
+    "seed:demo": "node src/config/seedDemo.js",
+    "seed:garments": "node src/config/seedGarments.js",
+    "create-admin": "node src/config/createAdmin.js",
+    "test": "node --test tests/orderPricing.test.js tests/authSecurity.test.js"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
-    "express": "^4.18.2",
-    "express-session": "^1.18.0",
-    "google-auth-library": "^9.0.0",
+    "express": "^4.22.3",
+    "express-rate-limit": "^8.7.6",
+    "express-validator": "^7.3.2",
+    "google-auth-library": "^11.4.1",
+    "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "^7.6.3",
-    "multer": "^2.4.0",
-    "passport": "^0.7.0",
-    "passport-google-oauth20": "^2.0.0",
+    "mongoose": "^9.13.6",
+    "multer": "^2.5.0",
     "validator": "^13.11.0"
   },
   "devDependencies": {
     "nodemon": "^3.0.1"
+  },
+  "overrides": {
+    "nodemon": {
+      "minimatch": "^11.0.21"
+    }
   }
 }

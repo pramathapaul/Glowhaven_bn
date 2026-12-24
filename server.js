@@ -1,22 +1,9 @@
-import dotenv from 'dotenv'
-
-dotenv.config()
-
 import app from './src/app.js'
+import { getEnv } from './src/config/env.js'
 
+const env = getEnv()
 
-
-const PORT = process.env.PORT || 5000
-
-app.listen(PORT, () => {
-  console.log(`🚀 Glow Haven Server running on port ${PORT}`)
-  console.log(`📦 Environment: ${process.env.NODE_ENV || 'development'}`)
-  console.log(`🔗 Server running on port ${PORT}`)
+app.listen(env.PORT, () => {
+  console.log(`Glow Haven Server running on port ${env.PORT}`)
+  console.log(`Environment: ${env.NODE_ENV}`)
 })
-
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    time: new Date().toISOString()
-  });
-});

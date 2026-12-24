@@ -62,11 +62,10 @@ const invoiceSchema = new mongoose.Schema({
 })
 
 // Generate invoice number before saving if not provided
-invoiceSchema.pre('save', function(next) {
+invoiceSchema.pre('save', function() {
   if (this.isNew && !this.invoiceNumber) {
     this.invoiceNumber = generateInvoiceNumber()
   }
-  next()
 })
 
 const Invoice = mongoose.model('Invoice', invoiceSchema)

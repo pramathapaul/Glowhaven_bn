@@ -14,24 +14,35 @@ import {
 } from '../controllers/orderController.js'
 import { protect, admin } from '../middleware/auth.js'
 import upload from '../middleware/upload.js'
+import {
+  createOrderRequest,
+  orderIdRequest,
+  orderMongoIdRequest,
+  invoiceOrderIdRequest,
+  paginationRequest,
+  adminOrdersQueryRequest,
+  updateOrderStatusRequest,
+  updatePaymentStatusRequest,
+  invoiceUploadFieldsRequest
+} from '../validation/schemas.js'
 
 const router = express.Router()
 
 // User routes
-router.post('/', protect, createOrder)
-router.get('/my-orders', protect, getUserOrders)
-router.get('/:id', protect, getOrder)
+router.post('/', protect, createOrderRequest, createOrder)
+router.get('/my-orders', protect, paginationRequest, getUserOrders)
+router.get('/:id', protect, orderIdRequest, getOrder)
 
 // Invoice routes (user and admin)
-router.get('/:orderId/invoice', protect, getInvoice)
+router.get('/:orderId/invoice', protect, invoiceOrderIdRequest, getInvoice)
 
 // Admin routes
-router.get('/admin/all', protect, admin, getAllOrders)
-router.get('/admin/:id', protect, admin, getOrderById)
-router.put('/:id/status', protect, admin, updateOrderStatus)
-router.put('/:id/payment', protect, admin, updatePaymentStatus)
-router.post('/:orderId/invoice', protect, admin, upload.single('invoiceFile'), uploadInvoice)
-router.delete('/:orderId/invoice', protect, admin, deleteInvoice)
-router.get('/admin/invoices/all', protect, admin, getAllInvoices)
+router.get('/admin/all', protect, admin, adminOrdersQueryRequest, getAllOrders)
+router.get('/admin/:id', protect, admin, orderMongoIdRequest, getOrderById)
+router.put('/:id/status', protect, admin, updateOrderStatusRequest, updateOrderStatus)
+router.put('/:id/payment', protect, admin, updatePaymentStatusRequest, updatePaymentStatus)
+router.post('/:orderId/invoice', protect, admin, upload.single('invoiceFile'), invoiceUploadFieldsRequest, uploadInvoice)
+router.delete('/:orderId/invoice', protect, admin, invoiceOrderIdRequest, deleteInvoice)
+router.get('/admin/invoices/all', protect, admin, paginationRequest, getAllInvoices)
 
 export default router
